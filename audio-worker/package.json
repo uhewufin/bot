@@ -5,5 +5,13 @@
   "scripts": {
     "postinstall": "cp node_modules/wasm-media-encoders/wasm/*.wasm src/",
     "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@wasm-audio-decoders/ogg-vorbis": "latest",
+    "mpg123-decoder": "^1.0.3",
+    "wasm-media-encoders": "^0.7.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
   }
 }
