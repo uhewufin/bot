@@ -1,3 +1,6 @@
 name = "audio-worker"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
+
+[alias]
+"@eshaz/web-worker" = "./src/stub-worker.js"
