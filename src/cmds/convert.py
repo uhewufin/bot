@@ -1,6 +1,6 @@
 import json
 
-from js import Blob, FormData, Object
+from js import Blob, FormData
 from pyodide.ffi import to_js
 from pyodide.http import pyfetch
 
@@ -21,17 +21,24 @@ def _get_option(interaction, name):
 
 async def _call_audio(env, path, data):
     """POST raw audio bytes to the audio Worker. Returns (bytes, format)."""
-    opts = to_js(
-        {"method": "POST", "body": to_js(data)},
-        dict_converter=Object.fromEntries,
+    resp = await env.AUDIO.fetch(
+        f"https://audio{path}",
+        method="POST",
+        body=to_js(data),
     )
-    resp = await env.AUDIO.fetch(f"https://audio{path}", opts)
 
     if resp.status != 200:
-        raise RuntimeError(await resp.text())
+        if hasattr(resp, "text"):
+            msg = await resp.text()
+        else:
+            msg = await resp.string()
+        raise RuntimeError(msg)
 
-    out = bytes((await resp.arrayBuffer()).to_py())
-    return out, resp.headers.get("X-Format")
+    body = await (resp.bytes() if hasattr(resp, "bytes") else resp.arrayBuffer())
+    if hasattr(body, "to_py"):
+        body = body.to_py()
+
+    return bytes(body), resp.headers.get("X-Format")
 
 
 async def _edit_original(interaction, content, file_bytes=None, filename=None):
