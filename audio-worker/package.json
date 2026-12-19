@@ -1,0 +1,9 @@
+{
+  "name": "audio-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "cp node_modules/wasm-media-encoders/wasm/*.wasm src/",
+    "deploy": "wrangler deploy"
+  }
+}
