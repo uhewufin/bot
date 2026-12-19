@@ -1,11 +1,15 @@
 import json
 
-from js import Blob, FormData
+from js import Blob, FormData, Object
 from pyodide.ffi import to_js
 from pyodide.http import pyfetch
 
 FORMATS = {"ogg", "mp3", "wav"}
 MAX_BYTES = 10 * 1024 * 1024  # Discord upload limit for bots without boosts
+
+
+def _ephemeral(text):
+    return {"type": 4, "data": {"content": text, "flags": 64}}
 
 
 def _get_option(interaction, name):
@@ -15,41 +19,19 @@ def _get_option(interaction, name):
     return None
 
 
-async def _convert(src_url, fmt, env):
-    job = {
-        "tasks": {
-            "import": {"operation": "import/url", "url": src_url},
-            "convert": {
-                "operation": "convert",
-                "input": "import",
-                "output_format": fmt,
-            },
-            "export": {"operation": "export/url", "input": "convert"},
-        }
-    }
-
-    # sync endpoint waits until the job finishes
-    resp = await pyfetch(
-        "https://sync.api.cloudconvert.com/v2/jobs",
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {env.CLOUDCONVERT_KEY}",
-            "Content-Type": "application/json",
-        },
-        body=json.dumps(job),
+async def _call_audio(env, path, data):
+    """POST raw audio bytes to the audio Worker. Returns (bytes, format)."""
+    opts = to_js(
+        {"method": "POST", "body": to_js(data)},
+        dict_converter=Object.fromEntries,
     )
-    data = await resp.json()
+    resp = await env.AUDIO.fetch(f"https://audio{path}", opts)
 
-    tasks = (data.get("data") or {}).get("tasks") or []
-    for t in tasks:
-        if t.get("status") == "error":
-            raise RuntimeError(t.get("message") or "conversion failed")
+    if resp.status != 200:
+        raise RuntimeError(await resp.text())
 
-    for t in tasks:
-        if t.get("operation") == "export/url" and t.get("result"):
-            return t["result"]["files"][0]["url"]
-
-    raise RuntimeError("CloudConvert returned no output file")
+    out = bytes((await resp.arrayBuffer()).to_py())
+    return out, resp.headers.get("X-Format")
 
 
 async def _edit_original(interaction, content, file_bytes=None, filename=None):
@@ -78,12 +60,10 @@ async def _edit_original(interaction, content, file_bytes=None, filename=None):
 
 async def _work(interaction, env, attachment, fmt):
     try:
-        out_url = await _convert(attachment["url"], fmt, env)
+        src = await (await pyfetch(attachment["url"])).bytes()
+        out, _ = await _call_audio(env, f"/convert?to={fmt}", src)
 
-        out = await pyfetch(out_url)
-        out_bytes = await out.bytes()
-
-        if len(out_bytes) > MAX_BYTES:
+        if len(out) > MAX_BYTES:
             await _edit_original(
                 interaction, "Converted file is too big to upload to Discord."
             )
@@ -91,10 +71,7 @@ async def _work(interaction, env, attachment, fmt):
 
         base = attachment["filename"].rsplit(".", 1)[0]
         await _edit_original(
-            interaction,
-            f"Converted to **{fmt}**",
-            out_bytes,
-            f"{base}.{fmt}",
+            interaction, f"Converted to **{fmt}**", out, f"{base}.{fmt}"
         )
 
     except Exception as exc:
@@ -111,13 +88,13 @@ async def run(interaction, env, ctx):
     attachment = (data.get("resolved") or {}).get("attachments", {}).get(att_id)
 
     if not attachment:
-        return {"type": 4, "data": {"content": "Attach an audio file.", "flags": 64}}
+        return _ephemeral("Attach an audio file.")
 
     if fmt not in FORMATS:
-        return {"type": 4, "data": {"content": "Format must be ogg, mp3 or wav.", "flags": 64}}
+        return _ephemeral("Format must be ogg, mp3 or wav.")
 
     if attachment.get("size", 0) > MAX_BYTES:
-        return {"type": 4, "data": {"content": "That file is too large (10 MB max).", "flags": 64}}
+        return _ephemeral("That file is too large (10 MB max).")
 
     ctx.waitUntil(_work(interaction, env, attachment, fmt))
 
