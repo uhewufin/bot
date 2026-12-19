@@ -10,7 +10,7 @@ import mp3Wasm from "./mp3.wasm";
 // Audacity export settings used by /loud
 const EXPORT_RATE = 44100;
 const OGG_QUALITY = 1; // Vorbis scale is -1..10, same as Audacity's slider
-const MP3_VBR_QUALITY = 9; // LAME scale is reversed: 0 = best, 9.999 = worst
+const MP3_BITRATE = 64; // kbit/s, constant so Discord can show the length
 
 // Audacity Wahwah params
 const WAH = { freq: 4, phase: 30, depth: 100, res: 10, offset: 100, gainDb: 30 };
@@ -26,6 +26,15 @@ function sniff(b) {
   return "unknown";
 }
 
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out`)), ms)
+    ),
+  ]);
+}
+
 async function decode(bytes) {
   const fmt = sniff(bytes);
 
@@ -33,7 +42,7 @@ async function decode(bytes) {
 
   if (fmt === "mp3") {
     const dec = new MPEGDecoder();
-    await dec.ready;
+    await withTimeout(dec.ready, 5000, "mp3 decoder startup");
     const r = dec.decode(bytes);
     dec.free();
     return { channels: r.channelData, sampleRate: r.sampleRate, fmt };
@@ -41,8 +50,8 @@ async function decode(bytes) {
 
   if (fmt === "ogg") {
     const dec = new OggVorbisDecoder();
-    await dec.ready;
-    const r = await dec.decodeFile(bytes);
+    await withTimeout(dec.ready, 5000, "ogg decoder startup");
+    const r = await withTimeout(dec.decodeFile(bytes), 15000, "ogg decode");
     dec.free();
     return { channels: r.channelData, sampleRate: r.sampleRate, fmt };
   }
@@ -261,7 +270,7 @@ async function encode(fmt, channels, rate, opts = {}) {
     enc.configure({
       channels: channels.length,
       sampleRate: rate,
-      vbrQuality: opts.mp3Quality ?? 4,
+      bitrate: opts.mp3Bitrate ?? 128,
       ...(opts.mp3OutRate ? { outputSampleRate: opts.mp3OutRate } : {}),
     });
     return runEncoder(enc, channels);
@@ -282,7 +291,7 @@ async function loud(audio) {
   // Same format out as in
   return encode(audio.fmt, processed, EXPORT_RATE, {
     oggQuality: OGG_QUALITY,
-    mp3Quality: MP3_VBR_QUALITY,
+    mp3Bitrate: MP3_BITRATE,
     mp3OutRate: EXPORT_RATE,
   });
 }
