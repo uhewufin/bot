@@ -5,3 +5,7 @@ compatibility_flags = ["python_workers"]
 
 [vars]
 PID = "112f5423c3c0af8cd95f31a8f0b99cb0736b9f533c04d3c25e82cecd9373031d"
+
+[[services]]
+binding = "AUDIO"
+service = "audio-worker"
