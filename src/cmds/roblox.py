@@ -47,6 +47,14 @@ def _unframe(blob):
     return meta, ogg, png
 
 
+async def _stage(name, call):
+    """Tag errors with the stage that failed so the Discord reply says which."""
+    try:
+        return await call
+    except Exception as exc:
+        raise RuntimeError(f"{name} failed: {exc}") from exc
+
+
 def _fmt(value, unit):
     return "n/a" if value is None else f"{value:.1f} {unit}"
 
@@ -56,9 +64,13 @@ async def _work(interaction, env, attachment, quality):
         src = await (await pyfetch(attachment["url"])).bytes()
 
         # Separate Worker calls so each gets its own CPU budget
-        pass1, _ = await _call_audio(env, f"/roblox/pass?quality={quality}&first=1", src)
-        pass2, _ = await _call_audio(env, f"/roblox/pass?quality={quality}", pass1)
-        raw, _ = await _call_audio(env, "/roblox/analyze", pass2)
+        pass1, _ = await _stage(
+            "pass 1", _call_audio(env, f"/roblox/pass?quality={quality}&first=1", src)
+        )
+        pass2, _ = await _stage(
+            "pass 2", _call_audio(env, f"/roblox/pass?quality={quality}", pass1)
+        )
+        raw, _ = await _stage("analysis", _call_audio(env, "/roblox/analyze", pass2))
         meta, ogg, png = _unframe(raw)
 
         if len(ogg) + len(png) > MAX_BYTES:
