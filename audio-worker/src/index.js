@@ -180,6 +180,87 @@ function resample(x, from, to) {
   return out;
 }
 
+// ---------- /adjust: speed + pitch ----------
+
+// speed=2 -> play 2x faster; speed=-2 -> play 2x slower (reciprocal of 2).
+function speedRatio(speed) {
+  if (speed > 0) return speed;
+  if (speed < 0) return 1 / Math.abs(speed);
+  throw new Error("Speed can't be 0.");
+}
+
+// pitch=2 -> +12 semitones (an octave up); pitch=-2 -> -12 semitones. The
+// exponential form falls out naturally for negative values (an octave down
+// is exactly the reciprocal frequency ratio of an octave up).
+function semitoneRatio(pitch) {
+  return 2 ** (pitch / 2);
+}
+
+function hannWindow(n) {
+  const w = new Float32Array(n);
+  for (let i = 0; i < n; i++) w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
+  return w;
+}
+
+// Granular overlap-add pitch shifter: changes pitch by `ratio` while keeping
+// the buffer's length (and therefore duration) the same. Grains are written
+// at a fixed output hop but read from the input at hop*ratio, so a higher
+// ratio packs more input content into the same output span (higher pitch).
+function pitchShift(x, ratio, frameSize = 2048, overlap = 4) {
+  if (ratio === 1) return x;
+
+  const hop = Math.floor(frameSize / overlap);
+  const win = hannWindow(frameSize);
+  const out = new Float32Array(x.length);
+  const weight = new Float32Array(x.length);
+
+  let inPos = 0;
+  for (let outPos = 0; outPos + frameSize <= x.length; outPos += hop) {
+    for (let i = 0; i < frameSize; i++) {
+      const src = inPos + i;
+      const i0 = Math.floor(src);
+      if (i0 < 0 || i0 + 1 >= x.length) continue;
+      const frac = src - i0;
+      const s = x[i0] * (1 - frac) + x[i0 + 1] * frac;
+      out[outPos + i] += s * win[i];
+      weight[outPos + i] += win[i];
+    }
+    inPos += hop * ratio;
+  }
+
+  for (let i = 0; i < out.length; i++) {
+    if (weight[i] > 1e-6) out[i] /= weight[i];
+  }
+
+  return out;
+}
+
+// ---------- /amplify ----------
+
+function peakAbs(channels) {
+  let peak = 0;
+  for (const ch of channels) {
+    for (let i = 0; i < ch.length; i++) {
+      const a = Math.abs(ch[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  return peak;
+}
+
+// ---------- /distort ----------
+
+function distortChannels(channels, amount) {
+  const a = Math.max(0, Math.min(1, amount));
+  return channels.map((ch) => {
+    const out = new Float32Array(ch.length);
+    for (let i = 0; i < ch.length; i++) {
+      out[i] = ch[i] * (1 - a) + (Math.random() * 2 - 1) * a;
+    }
+    return out;
+  });
+}
+
 // ---------- WAV out (16-bit PCM) ----------
 
 function encodeWav(channels, rate) {
@@ -210,6 +291,41 @@ function encodeWav(channels, rate) {
       const v = Math.max(-1, Math.min(1, channels[c][i]));
       dv.setInt16(o, Math.round(v * 32767), true);
       o += 2;
+    }
+  }
+  return new Uint8Array(buf);
+}
+
+// 32-bit float WAV: doesn't clamp, so a signal pushed past 0 dBFS (amplitude
+// > 1) is stored intact instead of being squashed. Only used by /amplify
+// when clipping wasn't limited.
+function encodeWavFloat32(channels, rate) {
+  const nch = channels.length;
+  const frames = channels[0].length;
+  const dataLen = frames * nch * 4;
+  const buf = new ArrayBuffer(44 + dataLen);
+  const dv = new DataView(buf);
+  const w = (o, str) => [...str].forEach((ch, i) => dv.setUint8(o + i, ch.charCodeAt(0)));
+
+  w(0, "RIFF");
+  dv.setUint32(4, 36 + dataLen, true);
+  w(8, "WAVE");
+  w(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 3, true); // 3 = IEEE float
+  dv.setUint16(22, nch, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * nch * 4, true);
+  dv.setUint16(32, nch * 4, true);
+  dv.setUint16(34, 32, true);
+  w(36, "data");
+  dv.setUint32(40, dataLen, true);
+
+  let o = 44;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < nch; c++) {
+      dv.setFloat32(o, channels[c][i], true);
+      o += 4;
     }
   }
   return new Uint8Array(buf);
@@ -393,6 +509,82 @@ async function merge(input, mainIdx) {
   return { out: await encode(fmt, channels, rate), fmt };
 }
 
+async function adjust(audio, speed, pitch) {
+  const sRatio = speedRatio(speed);
+  const pRatio = semitoneRatio(pitch);
+
+  let channels = audio.channels;
+  if (pRatio !== 1) channels = channels.map((ch) => pitchShift(ch, pRatio));
+  if (sRatio !== 1) channels = channels.map((ch) => resample(ch, sRatio, 1));
+
+  return encode(audio.fmt, channels, audio.sampleRate);
+}
+
+// start/end are seconds, either may be null (meaning "from the very start" /
+// "to the very end"). part picks which side of the two cut points to keep.
+async function cutAudio(audio, start, end, part) {
+  const rate = audio.sampleRate;
+  const total = audio.channels[0].length;
+  const duration = total / rate;
+
+  let s = start == null ? 0 : Math.max(0, Math.min(duration, start));
+  let e = end == null ? duration : Math.max(0, Math.min(duration, end));
+  if (e < s) [s, e] = [e, s];
+
+  let from, to;
+  if (part === "left") {
+    from = 0;
+    to = s;
+  } else if (part === "right") {
+    from = e;
+    to = duration;
+  } else {
+    from = s;
+    to = e;
+  }
+
+  const i0 = Math.round(from * rate);
+  const i1 = Math.round(to * rate);
+  if (i1 <= i0) throw new Error("That cut is empty — check the timestamps.");
+
+  const channels = audio.channels.map((ch) => ch.slice(i0, i1));
+  return encode(audio.fmt, channels, rate);
+}
+
+async function amplify(audio, db, allowClipping) {
+  const requestedGain = 10 ** (db / 20);
+  const peak = peakAbs(audio.channels);
+
+  // ogg/wav can represent a signal past 0 dBFS without hard-clipping it, so
+  // the auto-limiter (Audacity-style: cap the gain so the peak lands at
+  // exactly 0 dBFS) only kicks in for other formats, and only when clipping
+  // wasn't explicitly allowed.
+  const exempt = audio.fmt === "ogg" || audio.fmt === "wav";
+  const limited = !allowClipping && !exempt;
+
+  let gain = requestedGain;
+  if (limited && peak > 0 && requestedGain > 1 / peak) {
+    gain = 1 / peak;
+  }
+
+  const channels = audio.channels.map((ch) => {
+    const out = new Float32Array(ch.length);
+    for (let i = 0; i < ch.length; i++) out[i] = ch[i] * gain;
+    return out;
+  });
+
+  if (audio.fmt === "wav" && !limited) {
+    return encodeWavFloat32(channels, audio.sampleRate);
+  }
+
+  return encode(audio.fmt, channels, audio.sampleRate);
+}
+
+async function distortRoute(audio, amount) {
+  const channels = distortChannels(audio.channels, amount);
+  return encode(audio.fmt, channels, audio.sampleRate);
+}
+
 export default {
   async fetch(request) {
     if (request.method !== "POST") {
@@ -423,6 +615,28 @@ export default {
       } else if (url.pathname === "/convert") {
         fmt = url.searchParams.get("to") || "";
         out = await convert(audio, fmt);
+      } else if (url.pathname === "/adjust") {
+        const speed = Number(url.searchParams.get("speed") ?? 1);
+        const pitch = Number(url.searchParams.get("pitch") ?? 0);
+        out = await adjust(audio, speed, pitch);
+        fmt = audio.fmt;
+      } else if (url.pathname === "/cut") {
+        const rawStart = url.searchParams.get("start");
+        const rawEnd = url.searchParams.get("end");
+        const start = rawStart === null ? null : Number(rawStart);
+        const end = rawEnd === null ? null : Number(rawEnd);
+        const part = url.searchParams.get("part") || "middle";
+        out = await cutAudio(audio, start, end, part);
+        fmt = audio.fmt;
+      } else if (url.pathname === "/amplify") {
+        const db = Number(url.searchParams.get("db") || 0);
+        const allowClipping = url.searchParams.get("clipping") === "1";
+        out = await amplify(audio, db, allowClipping);
+        fmt = audio.fmt;
+      } else if (url.pathname === "/distort") {
+        const amount = Number(url.searchParams.get("amount") ?? 0);
+        out = await distortRoute(audio, amount);
+        fmt = audio.fmt;
       } else {
         return new Response("Not found", { status: 404 });
       }
