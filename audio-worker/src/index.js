@@ -1,6 +1,7 @@
 import { createEncoder } from "wasm-media-encoders";
 import { Audio, decode as abDecode, encode as abEncode } from "audiobox";
 import { decodeOgg } from "./vorbis.js";
+import { loudness, truePeak, waveformPng, frame } from "./roblox.js";
 
 // Encoders only (ogg/mp3). Copied into src/ by the postinstall script.
 // Wrangler compiles imported .wasm files ahead of time, which is the only
@@ -17,6 +18,9 @@ const MP3_BITRATE = 64; // kbit/s, constant so Discord can show the length
 const WAH = { freq: 4, phase: 30, depth: 100, res: 10, offset: 100, gainDb: 30 };
 const AMP_DB = 20;
 const LFO_SKIP = 30;
+
+// /roblox default Vorbis quality (same -1..10 scale as ffmpeg's -q:a)
+const ROBLOX_DEFAULT_QUALITY = 0.5;
 
 function sniff(b) {
   const s = (i, n) => String.fromCharCode(...b.subarray(i, i + n));
@@ -291,6 +295,42 @@ async function loud(audio) {
   });
 }
 
+// Float -> 16-bit PCM -> float, like ffmpeg's aformat=sample_fmts=s16
+function quantize16(channels) {
+  return channels.map((c) => {
+    const out = new Float32Array(c.length);
+    for (let i = 0; i < c.length; i++) {
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(c[i] * 32768))) / 32768;
+    }
+    return out;
+  });
+}
+
+// Two Vorbis passes, then measure the result
+async function roblox(audio, quality) {
+  const opts = { oggQuality: Math.max(-1, Math.min(10, quality)) };
+
+  const pass1 = await encode("ogg", quantize16(audio.channels.slice(0, 2)), audio.sampleRate, opts);
+  const mid = await decode(pass1);
+  const pass2 = await encode("ogg", mid.channels, mid.sampleRate, opts);
+  const final = await decode(pass2);
+
+  const duration = final.channels[0].length / final.sampleRate;
+  const png = await waveformPng(final.channels);
+
+  return frame(
+    {
+      duration,
+      bitrate: duration > 0 ? Math.round((pass2.length * 8) / duration / 1000) : 0,
+      sampleRate: final.sampleRate,
+      lufs: loudness(final.channels, final.sampleRate),
+      peak: truePeak(final.channels),
+    },
+    pass2,
+    png
+  );
+}
+
 async function convert(audio, to) {
   if (!["ogg", "mp3", "wav", "flac"].includes(to)) {
     throw new Error("Format must be ogg, mp3, wav or flac.");
@@ -315,6 +355,10 @@ export default {
       if (url.pathname === "/loud") {
         out = await loud(audio);
         fmt = audio.fmt;
+      } else if (url.pathname === "/roblox") {
+        const q = parseFloat(url.searchParams.get("quality"));
+        out = await roblox(audio, Number.isFinite(q) ? q : ROBLOX_DEFAULT_QUALITY);
+        fmt = "roblox";
       } else if (url.pathname === "/convert") {
         fmt = url.searchParams.get("to") || "";
         out = await convert(audio, fmt);
