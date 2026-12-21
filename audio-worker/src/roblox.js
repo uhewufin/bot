@@ -1,113 +1,250 @@
-import json
+// Helpers for the /roblox route: loudness (ITU-R BS.1770 / EBU R128),
+// true peak, a waveform PNG and the framing used to send it all back.
+// Pure JS, no dependencies (PNG deflate uses the Workers CompressionStream).
 
-from js import Blob, FormData
-from pyodide.ffi import to_js
-from pyodide.http import pyfetch
+// ---------- loudness ----------
 
-from cmds.convert import _call_audio, _ephemeral, _get_option
+function biquad(x, b0, b1, b2, a1, a2) {
+  const out = new Float64Array(x.length);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i];
+    const y = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = xi;
+    y2 = y1; y1 = y;
+    out[i] = y;
+  }
+  return out;
+}
 
-MAX_BYTES = 10 * 1024 * 1024  # Discord upload limit for bots without boosts
-DEFAULT_QUALITY = 0.5  # same scale as ffmpeg's -q:a: -1 (worst) to 10 (best)
+// K-weighting: high shelf, then high-pass (coefficients for any sample rate)
+function kWeight(x, rate) {
+  let f0 = 1681.974450955533;
+  let Q = 0.7071752369554196;
+  const G = 3.999843853973347;
+  let K = Math.tan((Math.PI * f0) / rate);
+  const Vh = 10 ** (G / 20);
+  const Vb = Vh ** 0.4996667741545416;
+  let a0 = 1 + K / Q + K * K;
+  const shelved = biquad(
+    x,
+    (Vh + (Vb * K) / Q + K * K) / a0,
+    (2 * (K * K - Vh)) / a0,
+    (Vh - (Vb * K) / Q + K * K) / a0,
+    (2 * (K * K - 1)) / a0,
+    (1 - K / Q + K * K) / a0
+  );
 
+  f0 = 38.13547087602444;
+  Q = 0.5003270373238773;
+  K = Math.tan((Math.PI * f0) / rate);
+  a0 = 1 + K / Q + K * K;
+  return biquad(shelved, 1, -2, 1, (2 * (K * K - 1)) / a0, (1 - K / Q + K * K) / a0);
+}
 
-async def _edit_original(interaction, content, files=None):
-    """PATCH the deferred reply. files is a list of (filename, bytes)."""
-    url = (
-        f"https://discord.com/api/v10/webhooks/"
-        f"{interaction['application_id']}/{interaction['token']}"
-        f"/messages/@original"
-    )
+// Integrated loudness in LUFS (400 ms blocks, 75% overlap, -70 abs gate,
+// -10 LU relative gate). Returns null when there is nothing to measure.
+export function loudness(channels, rate) {
+  const chs = channels.slice(0, 2).map((c) => kWeight(c, rate));
+  const n = chs[0].length;
+  const block = Math.round(0.4 * rate);
+  const step = Math.round(0.1 * rate);
+  if (n < block) return null;
 
-    if not files:
-        await pyfetch(
-            url,
-            method="PATCH",
-            headers={"Content-Type": "application/json"},
-            body=json.dumps({"content": content}),
-        )
-        return
+  const pre = chs.map((c) => {
+    const p = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) p[i + 1] = p[i] + c[i] * c[i];
+    return p;
+  });
 
-    form = FormData.new()
-    form.append("payload_json", json.dumps({"content": content}))
-    for i, (name, data) in enumerate(files):
-        blob = Blob.new(to_js([to_js(data)]))
-        form.append(f"files[{i}]", blob, name)
+  const z = [];
+  for (let s = 0; s + block <= n; s += step) {
+    let sum = 0;
+    for (const p of pre) sum += (p[s + block] - p[s]) / block;
+    z.push(sum);
+  }
 
-    await pyfetch(url, method="PATCH", body=form)
+  const lk = (v) => -0.691 + 10 * Math.log10(v);
+  const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
 
+  const aboveAbs = z.filter((v) => lk(v) > -70);
+  if (!aboveAbs.length) return null;
 
-def _unframe(blob):
-    """Split the audio Worker's reply: [u32 json length][json][ogg][png]."""
-    head_len = int.from_bytes(blob[:4], "big")
-    meta = json.loads(blob[4 : 4 + head_len].decode("utf-8"))
+  const relGate = lk(mean(aboveAbs)) - 10;
+  const kept = aboveAbs.filter((v) => lk(v) > relGate);
+  return kept.length ? lk(mean(kept)) : null;
+}
 
-    start = 4 + head_len
-    ogg = blob[start : start + meta["oggLen"]]
-    png = blob[start + meta["oggLen"] : start + meta["oggLen"] + meta["pngLen"]]
-    return meta, ogg, png
+// ---------- true peak (4x oversampled) ----------
 
+const TP_TAPS = 12;
+const TP_FRACS = [0.25, 0.5, 0.75];
+const TP_KERNELS = TP_FRACS.map((f) => {
+  const k = [];
+  for (let j = -TP_TAPS + 1; j <= TP_TAPS; j++) {
+    const d = f - j;
+    const sinc = d === 0 ? 1 : Math.sin(Math.PI * d) / (Math.PI * d);
+    const win = 0.5 * (1 + Math.cos((Math.PI * d) / (TP_TAPS + 1)));
+    k.push(sinc * win);
+  }
+  return k;
+});
 
-def _fmt(value, unit):
-    return "n/a" if value is None else f"{value:.1f} {unit}"
+// dBFS, or null for digital silence
+export function truePeak(channels) {
+  const chs = channels.slice(0, 2);
+  let peak = 0;
+  for (const c of chs) {
+    for (let i = 0; i < c.length; i++) {
+      const a = Math.abs(c[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak === 0) return null;
 
+  // Only places near the top can hide an inter-sample overshoot
+  const thresh = peak * 0.7;
+  let tp = peak;
+  for (const c of chs) {
+    const n = c.length;
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(c[i]) < thresh && Math.abs(c[i + 1]) < thresh) continue;
+      for (const kernel of TP_KERNELS) {
+        let v = 0;
+        for (let t = 0; t < kernel.length; t++) {
+          const j = i - TP_TAPS + 1 + t;
+          if (j >= 0 && j < n) v += c[j] * kernel[t];
+        }
+        const a = Math.abs(v);
+        if (a > tp) tp = a;
+      }
+    }
+  }
+  return 20 * Math.log10(tp);
+}
 
-async def _work(interaction, env, attachment, quality):
-    try:
-        src = await (await pyfetch(attachment["url"])).bytes()
+// ---------- waveform PNG ----------
 
-        # Separate Worker calls so each gets its own CPU budget
-        pass1, _ = await _call_audio(env, f"/roblox/pass?quality={quality}&first=1", src)
-        pass2, _ = await _call_audio(env, f"/roblox/pass?quality={quality}", pass1)
-        raw, _ = await _call_audio(env, "/roblox/analyze", pass2)
-        meta, ogg, png = _unframe(raw)
+let crcTable = null;
+function crc32(buf) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
 
-        if len(ogg) + len(png) > MAX_BYTES:
-            await _edit_original(
-                interaction, "Result is too big to upload to Discord."
-            )
-            return
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
 
-        duration = meta["duration"]
-        minutes = int(duration // 60)
-        seconds = int(duration % 60)
+async function zlibDeflate(raw) {
+  const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
 
-        base = attachment["filename"].rsplit(".", 1)[0]
-        content = (
-            f"processed `{attachment['filename']}`\n"
-            f"duration: {minutes}:{seconds:02d}\n"
-            f"bitrate: {meta['bitrate']} kbps\n"
-            f"sample rate: {meta['sampleRate']}hz\n"
-            f"integrated: {_fmt(meta['lufs'], 'LUFS')}\n"
-            f"peak: {_fmt(meta['peak'], 'dBFS')}"
-        )
+async function encodePng(rgb, w, h) {
+  const raw = new Uint8Array(h * (1 + w * 3));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 3)] = 0; // filter: none
+    raw.set(rgb.subarray(y * w * 3, (y + 1) * w * 3), y * (1 + w * 3) + 1);
+  }
 
-        await _edit_original(
-            interaction,
-            content,
-            [("waveform.png", png), (f"{base}.ogg", ogg)],
-        )
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, w);
+  dv.setUint32(4, h);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
 
-    except Exception as exc:
-        print(f"[roblox] error: {exc}")
-        await _edit_original(interaction, f"Error processing file: `{exc}`")
+  const parts = [
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", await zlibDeflate(raw)),
+    pngChunk("IEND", new Uint8Array(0)),
+  ];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
 
+// Peak envelope (dark blue) with the average level (light blue) on top,
+// one band per channel, black background.
+export async function waveformPng(channels, w = 1920, h = 660) {
+  const chs = channels.slice(0, 2);
+  const n = chs[0].length;
+  const rgb = new Uint8Array(w * h * 3);
+  const band = Math.floor(h / chs.length);
+  const PEAK = [0x32, 0x32, 0xc8];
+  const AVG = [0x64, 0x64, 0xdc];
 
-async def run(interaction, env, ctx):
-    data = interaction.get("data") or {}
+  const vline = (x, y0, y1, top, bottom, color) => {
+    let a = Math.round(Math.min(y0, y1));
+    let b = Math.round(Math.max(y0, y1));
+    a = Math.max(top, Math.min(bottom, a));
+    b = Math.max(top, Math.min(bottom, b));
+    for (let y = a; y <= b; y++) {
+      const o = (y * w + x) * 3;
+      rgb[o] = color[0];
+      rgb[o + 1] = color[1];
+      rgb[o + 2] = color[2];
+    }
+  };
 
-    att_id = _get_option(interaction, "file")
-    quality = _get_option(interaction, "quality")
+  if (n > 0) {
+    chs.forEach((c, ci) => {
+      const top = ci * band;
+      const bottom = top + band - 1;
+      const mid = top + (band - 1) / 2;
+      const half = (band - 1) / 2;
 
-    attachment = (data.get("resolved") or {}).get("attachments", {}).get(att_id)
+      for (let x = 0; x < w; x++) {
+        const s0 = Math.min(n - 1, Math.floor((x * n) / w));
+        const s1 = Math.min(n, Math.max(s0 + 1, Math.floor(((x + 1) * n) / w)));
+        let mn = Infinity, mx = -Infinity, sum = 0;
+        for (let i = s0; i < s1; i++) {
+          const v = Math.max(-1, Math.min(1, c[i]));
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+          sum += Math.abs(v);
+        }
+        const avg = sum / (s1 - s0);
+        vline(x, mid - mx * half, mid - mn * half, top, bottom, PEAK);
+        vline(x, mid - avg * half, mid + avg * half, top, bottom, AVG);
+      }
+    });
+  }
 
-    if not attachment:
-        return _ephemeral("Attach an audio file.")
+  return encodePng(rgb, w, h);
+}
 
-    if attachment.get("size", 0) > MAX_BYTES:
-        return _ephemeral("That file is too large (10 MB max).")
+// ---------- response framing ----------
+// [4 bytes big-endian JSON length][JSON meta][ogg bytes][png bytes]
 
-    quality = DEFAULT_QUALITY if quality is None else max(-1.0, min(10.0, float(quality)))
-
-    ctx.waitUntil(_work(interaction, env, attachment, quality))
-
-    return {"type": 5}  # deferred "thinking..." response
+export function frame(meta, ogg, png) {
+  const head = new TextEncoder().encode(
+    JSON.stringify({ ...meta, oggLen: ogg.length, pngLen: png.length })
+  );
+  const out = new Uint8Array(4 + head.length + ogg.length + png.length);
+  new DataView(out.buffer).setUint32(0, head.length);
+  out.set(head, 4);
+  out.set(ogg, 4 + head.length);
+  out.set(png, 4 + head.length + ogg.length);
+  return out;
+}
