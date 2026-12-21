@@ -19,9 +19,6 @@ const WAH = { freq: 4, phase: 30, depth: 100, res: 10, offset: 100, gainDb: 30 }
 const AMP_DB = 20;
 const LFO_SKIP = 30;
 
-// /roblox default Vorbis quality (same -1..10 scale as ffmpeg's -q:a)
-const ROBLOX_DEFAULT_QUALITY = 0.5;
-
 function sniff(b) {
   const s = (i, n) => String.fromCharCode(...b.subarray(i, i + n));
   if (s(0, 4) === "RIFF" && s(8, 4) === "WAVE") return "wav";
@@ -306,29 +303,69 @@ function quantize16(channels) {
   });
 }
 
-// One Vorbis pass. /roblox is split into separate Worker calls (pass 1,
-// pass 2, analyze) because each invocation has its own CPU time budget.
-async function robloxPass(audio, quality, first) {
-  const channels = audio.channels.slice(0, 2);
-  return encode("ogg", first ? quantize16(channels) : channels, audio.sampleRate, {
-    oggQuality: Math.max(-1, Math.min(10, quality)),
-  });
+// Discord's upload limit for bots without boosts
+const ROBLOX_MAX_BYTES = 10 * 1024 * 1024;
+
+// 16-bit PCM WAV from floats that quantize16() already rounded
+function encodeWavPcm16(channels, rate) {
+  const nch = channels.length;
+  const frames = channels[0].length;
+  const dataLen = frames * nch * 2;
+  const buf = new ArrayBuffer(44 + dataLen);
+  const dv = new DataView(buf);
+  const w = (o, str) => [...str].forEach((ch, i) => dv.setUint8(o + i, ch.charCodeAt(0)));
+
+  w(0, "RIFF");
+  dv.setUint32(4, 36 + dataLen, true);
+  w(8, "WAVE");
+  w(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, nch, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * nch * 2, true);
+  dv.setUint16(32, nch * 2, true);
+  dv.setUint16(34, 16, true);
+  w(36, "data");
+  dv.setUint32(40, dataLen, true);
+
+  let o = 44;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < nch; c++) {
+      dv.setInt16(o, Math.round(channels[c][i] * 32768), true);
+      o += 2;
+    }
+  }
+  return new Uint8Array(buf);
 }
 
-// Decode the final ogg, measure it and draw the waveform
-async function robloxAnalyze(audio, ogg) {
-  const duration = audio.channels[0].length / audio.sampleRate;
-  const png = await waveformPng(audio.channels);
+// Just a 16-bit conversion (like ffmpeg's aformat=sample_fmts=s16): no lossy
+// re-encode. Returns the WAV plus loudness stats and a waveform.
+async function roblox(audio) {
+  const nch = Math.min(2, audio.channels.length);
+  const frames = audio.channels[0].length;
+  const wavBytes = 44 + frames * nch * 2;
+  if (wavBytes > ROBLOX_MAX_BYTES) {
+    throw new Error(
+      `A 16-bit WAV of this file would be ${(wavBytes / 1048576).toFixed(1)} MB, ` +
+        `over Discord's ${ROBLOX_MAX_BYTES / 1048576} MB upload limit. Use a shorter clip.`
+    );
+  }
+
+  const channels = quantize16(audio.channels.slice(0, nch));
+  const wav = encodeWavPcm16(channels, audio.sampleRate);
+  const duration = frames / audio.sampleRate;
+  const png = await waveformPng(channels);
 
   return frame(
     {
       duration,
-      bitrate: duration > 0 ? Math.round((ogg.length * 8) / duration / 1000) : 0,
+      bitrate: duration > 0 ? Math.round((wav.length * 8) / duration / 1000) : 0,
       sampleRate: audio.sampleRate,
-      lufs: loudness(audio.channels, audio.sampleRate),
-      peak: truePeak(audio.channels),
+      lufs: loudness(channels, audio.sampleRate),
+      peak: truePeak(channels),
     },
-    ogg,
+    wav,
     png
   );
 }
@@ -357,17 +394,9 @@ export default {
       if (url.pathname === "/loud") {
         out = await loud(audio);
         fmt = audio.fmt;
-      } else if (url.pathname === "/roblox/pass") {
-        const q = parseFloat(url.searchParams.get("quality"));
-        out = await robloxPass(
-          audio,
-          Number.isFinite(q) ? q : ROBLOX_DEFAULT_QUALITY,
-          url.searchParams.get("first") === "1"
-        );
-        fmt = "ogg";
-      } else if (url.pathname === "/roblox/analyze") {
-        out = await robloxAnalyze(audio, input);
-        fmt = "roblox";
+      } else if (url.pathname === "/roblox") {
+        out = await roblox(audio);
+        fmt = "wav";
       } else if (url.pathname === "/convert") {
         fmt = url.searchParams.get("to") || "";
         out = await convert(audio, fmt);
