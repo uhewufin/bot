@@ -235,16 +235,16 @@ export async function waveformPng(channels, w = 1920, h = 660) {
 }
 
 // ---------- response framing ----------
-// [4 bytes big-endian JSON length][JSON meta][ogg bytes][png bytes]
+// [4 bytes big-endian JSON length][JSON meta][audio bytes][png bytes]
 
-export function frame(meta, ogg, png) {
+export function frame(meta, audio, png) {
   const head = new TextEncoder().encode(
-    JSON.stringify({ ...meta, oggLen: ogg.length, pngLen: png.length })
+    JSON.stringify({ ...meta, audioLen: audio.length, pngLen: png.length })
   );
-  const out = new Uint8Array(4 + head.length + ogg.length + png.length);
+  const out = new Uint8Array(4 + head.length + audio.length + png.length);
   new DataView(out.buffer).setUint32(0, head.length);
   out.set(head, 4);
-  out.set(ogg, 4 + head.length);
-  out.set(png, 4 + head.length + ogg.length);
+  out.set(audio, 4 + head.length);
+  out.set(png, 4 + head.length + audio.length);
   return out;
 }
