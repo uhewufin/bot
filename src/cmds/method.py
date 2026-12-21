@@ -1,6 +1,6 @@
 from pyodide.http import pyfetch
 
-from cmds.convert import _call_audio, _edit_original, _ephemeral
+from cmds.convert import _call_audio, _edit_original, _ephemeral, _message_audio
 
 MAX_BYTES = 10 * 1024 * 1024
 
@@ -82,3 +82,19 @@ async def run(interaction, env, ctx):
         return _ephemeral(f"Unknown method `{sub['name']}`.")
 
     return await handler(interaction, sub, env, ctx)
+
+
+# --- right-click (Apps) command: "Method loud" ---
+
+async def run_message(interaction, env, ctx):
+    attachment = _message_audio(interaction)
+
+    if not attachment:
+        return _ephemeral("That message doesn't have an audio file.")
+
+    if attachment.get("size", 0) > MAX_BYTES:
+        return _ephemeral("That file is too large (10 MB max).")
+
+    ctx.waitUntil(_work_loud(interaction, env, attachment))
+
+    return {"type": 5}
