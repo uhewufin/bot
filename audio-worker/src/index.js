@@ -2,6 +2,7 @@ import { createEncoder } from "wasm-media-encoders";
 import { Audio, decode as abDecode, encode as abEncode } from "audiobox";
 import { decodeOgg } from "./vorbis.js";
 import { loudness, truePeak, waveformPng, frame } from "./roblox.js";
+import { splitParts, joinAudio } from "./merge.js";
 
 // Encoders only (ogg/mp3). Copied into src/ by the postinstall script.
 // Wrangler compiles imported .wasm files ahead of time, which is the only
@@ -377,6 +378,21 @@ async function convert(audio, to) {
   return encode(to, audio.channels, audio.sampleRate);
 }
 
+// Several files in, one file out in the format of the main (middle) file.
+async function merge(input, mainIdx) {
+  const views = splitParts(input);
+  if (views.length < 2) throw new Error("Need at least two files to merge.");
+  if (!(mainIdx >= 0 && mainIdx < views.length)) mainIdx = 0;
+
+  // slice() gives each decoder its own buffer (no byteOffset to trip over)
+  const decoded = [];
+  for (const v of views) decoded.push(await decode(v.slice()));
+
+  const fmt = decoded[mainIdx].fmt;
+  const { channels, rate } = joinAudio(decoded, mainIdx);
+  return { out: await encode(fmt, channels, rate), fmt };
+}
+
 export default {
   async fetch(request) {
     if (request.method !== "POST") {
@@ -387,6 +403,13 @@ export default {
     const input = new Uint8Array(await request.arrayBuffer());
 
     try {
+      if (url.pathname === "/merge") {
+        const { out, fmt } = await merge(input, Number(url.searchParams.get("main") || 0));
+        return new Response(out, {
+          headers: { "Content-Type": "application/octet-stream", "X-Format": fmt },
+        });
+      }
+
       const audio = await decode(input);
       let out;
       let fmt;
