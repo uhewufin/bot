@@ -5,12 +5,26 @@ from cmds.convert import _call_audio, _edit_original, _ephemeral
 MAX_BYTES = 10 * 1024 * 1024
 
 
+def _ext_from_bytes(data):
+    """Work out the file type from the first bytes (no header needed)."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if data[:4] == b"OggS":
+        return "ogg"
+    if data[:4] == b"fLaC":
+        return "flac"
+    if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return "mp3"
+    return "bin"
+
+
 async def _work_loud(interaction, env, attachment):
     try:
         src = await (await pyfetch(attachment["url"])).bytes()
 
         # The audio Worker returns the same format it was given
-        out, fmt = await _call_audio(env, "/loud", src)
+        out, _ = await _call_audio(env, "/loud", src)
+        ext = _ext_from_bytes(out)
 
         if len(out) > MAX_BYTES:
             await _edit_original(
@@ -21,9 +35,9 @@ async def _work_loud(interaction, env, attachment):
         base = attachment["filename"].rsplit(".", 1)[0]
         await _edit_original(
             interaction,
-            "Applied **loud** (wahwah + 20 dB)",
+            f"Applied **method loud** to `{attachment["filename"]}`",
             out,
-            f"{base}_loud.{fmt}",
+            f"{base}_loud.{ext}",
         )
 
     except Exception as exc:
