@@ -494,6 +494,14 @@ async function convert(audio, to) {
   return encode(to, audio.channels, audio.sampleRate);
 }
 
+// Re-encode as ogg vorbis at a chosen sample rate and vorbis quality
+// (-1..10, Audacity's vorbis quality slider scale).
+async function exportAudio(audio, hz, quality) {
+  if (!(hz > 0)) throw new Error("hz must be a positive number.");
+  const channels = audio.channels.map((ch) => resample(ch, audio.sampleRate, hz));
+  return encode("ogg", channels, hz, { oggQuality: quality });
+}
+
 // Several files in, one file out in the format of the main (middle) file.
 async function merge(input, mainIdx) {
   const views = splitParts(input);
@@ -637,6 +645,11 @@ export default {
         const amount = Number(url.searchParams.get("amount") ?? 0);
         out = await distortRoute(audio, amount);
         fmt = audio.fmt;
+      } else if (url.pathname === "/export") {
+        const hz = Number(url.searchParams.get("hz") || 0);
+        const quality = Number(url.searchParams.get("quality") ?? 3);
+        out = await exportAudio(audio, hz, quality);
+        fmt = "ogg";
       } else {
         return new Response("Not found", { status: 404 });
       }
