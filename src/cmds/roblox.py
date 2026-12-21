@@ -55,8 +55,10 @@ async def _work(interaction, env, attachment, quality):
     try:
         src = await (await pyfetch(attachment["url"])).bytes()
 
-        # Two Vorbis passes + analysis all happen in the audio Worker
-        raw, _ = await _call_audio(env, f"/roblox?quality={quality}", src)
+        # Separate Worker calls so each gets its own CPU budget
+        pass1, _ = await _call_audio(env, f"/roblox/pass?quality={quality}&first=1", src)
+        pass2, _ = await _call_audio(env, f"/roblox/pass?quality={quality}", pass1)
+        raw, _ = await _call_audio(env, "/roblox/analyze", pass2)
         meta, ogg, png = _unframe(raw)
 
         if len(ogg) + len(png) > MAX_BYTES:
