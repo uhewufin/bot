@@ -5,6 +5,8 @@ from pyodide.ffi import to_js
 from pyodide.http import pyfetch
 
 FORMATS = {"ogg", "mp3", "wav"}
+FORMAT_ORDER = ("mp3", "ogg", "wav")  # button order for the right-click menu
+AUDIO_EXTS = {"mp3", "ogg", "wav", "flac"}
 MAX_BYTES = 10 * 1024 * 1024  # Discord upload limit for bots without boosts
 
 
@@ -17,6 +19,48 @@ def _get_option(interaction, name):
         if opt["name"] == name:
             return opt["value"]
     return None
+
+
+def _message_audio(interaction):
+    """First audio attachment on the message a right-click command was used on."""
+    data = interaction.get("data") or {}
+    message = (data.get("resolved") or {}).get("messages", {}).get(data.get("target_id")) or {}
+
+    for att in message.get("attachments") or []:
+        ext = (att.get("filename") or "").rsplit(".", 1)[-1].lower()
+        if (att.get("content_type") or "").startswith("audio/") or ext in AUDIO_EXTS:
+            return att
+
+    return None
+
+
+def _prompt(att, text, *buttons):
+    """Ephemeral reply that remembers the audio in an embed, so the button or
+    modal that comes next can find it again (the bot keeps no state)."""
+    return {
+        "type": 4,
+        "data": {
+            "flags": 64,
+            "embeds": [{"title": att["filename"][:256], "url": att["url"], "description": text}],
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 1, "custom_id": cid, "label": label}
+                        for cid, label in buttons
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def _prompt_audio(interaction):
+    """Read the audio back from the embed on the message a button/modal came from."""
+    embeds = (interaction.get("message") or {}).get("embeds") or []
+    if not embeds or not embeds[0].get("url"):
+        return None
+    return {"url": embeds[0]["url"], "filename": embeds[0].get("title") or "audio"}
 
 
 async def _call_audio(env, path, data):
@@ -106,3 +150,38 @@ async def run(interaction, env, ctx):
     ctx.waitUntil(_work(interaction, env, attachment, fmt))
 
     return {"type": 5}  # deferred "thinking..." response
+
+
+# --- right-click (Apps) command: "Convert" ---
+
+async def run_message(interaction, env, ctx):
+    att = _message_audio(interaction)
+
+    if not att:
+        return _ephemeral("That message doesn't have an audio file.")
+
+    if att.get("size", 0) > MAX_BYTES:
+        return _ephemeral("That file is too large (10 MB max).")
+
+    return _prompt(
+        att,
+        "Convert to:",
+        *[(f"convert:{fmt}", fmt.upper()) for fmt in FORMAT_ORDER],
+    )
+
+
+async def handle_component(interaction, env, ctx):
+    custom_id = (interaction.get("data") or {}).get("custom_id") or ""
+    fmt = custom_id.partition(":")[2]
+
+    if fmt not in FORMATS:
+        return _ephemeral("Format must be ogg, mp3 or wav.")
+
+    att = _prompt_audio(interaction)
+
+    if not att:
+        return _ephemeral("Couldn't find the audio. Use Convert on the message again.")
+
+    ctx.waitUntil(_work(interaction, env, att, fmt))
+
+    return {"type": 5}  # public "thinking..." reply, filled in by _work
