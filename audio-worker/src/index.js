@@ -1,9 +1,10 @@
 import { createEncoder } from "wasm-media-encoders";
-import { MPEGDecoder } from "mpg123-decoder";
-import { OggVorbisDecoder } from "@wasm-audio-decoders/ogg-vorbis";
+import { Audio, decode as abDecode, encode as abEncode } from "audiobox";
+import { decodeOgg } from "./vorbis.js";
 
-// Copied into src/ by the postinstall script. Wrangler compiles imported
-// .wasm files ahead of time, which is the only way Workers allow WASM.
+// Encoders only (ogg/mp3). Copied into src/ by the postinstall script.
+// Wrangler compiles imported .wasm files ahead of time, which is the only
+// way Workers allow WASM. All decoding is pure JS (audiobox + vorbis.js).
 import oggWasm from "./ogg.wasm";
 import mp3Wasm from "./mp3.wasm";
 
@@ -26,41 +27,31 @@ function sniff(b) {
   return "unknown";
 }
 
-function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out`)), ms)
-    ),
-  ]);
-}
-
 async function decode(bytes) {
   const fmt = sniff(bytes);
 
   if (fmt === "wav") return { ...decodeWav(bytes), fmt };
 
-  if (fmt === "mp3") {
-    const dec = new MPEGDecoder();
-    await withTimeout(dec.ready, 5000, "mp3 decoder startup");
-    const r = dec.decode(bytes);
-    dec.free();
-    return { channels: r.channelData, sampleRate: r.sampleRate, fmt };
+  // Pure-JS decoders (no WebAssembly): audiobox for mp3/flac, vorbis.js for ogg
+  if (fmt === "mp3" || fmt === "flac") {
+    const audio = await abDecode(bytes);
+    const channels = Array.from({ length: audio.channels }, (_, i) =>
+      audio.channelData(i)
+    );
+    return { channels, sampleRate: audio.sampleRate, fmt };
   }
 
   if (fmt === "ogg") {
-    const dec = new OggVorbisDecoder();
-    await withTimeout(dec.ready, 5000, "ogg decoder startup");
-    const r = await withTimeout(dec.decodeFile(bytes), 15000, "ogg decode");
-    dec.free();
-    return { channels: r.channelData, sampleRate: r.sampleRate, fmt };
+    const r = decodeOgg(bytes);
+    let channels = r.channels;
+    // Vorbis surround order: take the front left/right pair
+    if (channels.length > 2) {
+      channels = channels.length === 4 ? [channels[0], channels[1]] : [channels[0], channels[2]];
+    }
+    return { channels, sampleRate: r.sampleRate, fmt };
   }
 
-  throw new Error(
-    fmt === "flac"
-      ? "FLAC isn't supported (use mp3, ogg or wav)."
-      : "Unrecognised audio format (use mp3, ogg or wav)."
-  );
+  throw new Error("Unrecognised audio format (use mp3, ogg, flac or wav).");
 }
 
 // ---------- WAV in ----------
@@ -255,6 +246,10 @@ async function encode(fmt, channels, rate, opts = {}) {
 
   if (fmt === "wav") return encodeWav(channels, rate);
 
+  if (fmt === "flac") {
+    return abEncode(new Audio(channels, rate), "flac", { compressionLevel: 5 });
+  }
+
   if (fmt === "ogg") {
     const enc = await createEncoder("audio/ogg", oggWasm);
     enc.configure({
@@ -297,8 +292,8 @@ async function loud(audio) {
 }
 
 async function convert(audio, to) {
-  if (!["ogg", "mp3", "wav"].includes(to)) {
-    throw new Error("Format must be ogg, mp3 or wav.");
+  if (!["ogg", "mp3", "wav", "flac"].includes(to)) {
+    throw new Error("Format must be ogg, mp3, wav or flac.");
   }
   return encode(to, audio.channels, audio.sampleRate);
 }
