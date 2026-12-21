@@ -306,27 +306,29 @@ function quantize16(channels) {
   });
 }
 
-// Two Vorbis passes, then measure the result
-async function roblox(audio, quality) {
-  const opts = { oggQuality: Math.max(-1, Math.min(10, quality)) };
+// One Vorbis pass. /roblox is split into separate Worker calls (pass 1,
+// pass 2, analyze) because each invocation has its own CPU time budget.
+async function robloxPass(audio, quality, first) {
+  const channels = audio.channels.slice(0, 2);
+  return encode("ogg", first ? quantize16(channels) : channels, audio.sampleRate, {
+    oggQuality: Math.max(-1, Math.min(10, quality)),
+  });
+}
 
-  const pass1 = await encode("ogg", quantize16(audio.channels.slice(0, 2)), audio.sampleRate, opts);
-  const mid = await decode(pass1);
-  const pass2 = await encode("ogg", mid.channels, mid.sampleRate, opts);
-  const final = await decode(pass2);
-
-  const duration = final.channels[0].length / final.sampleRate;
-  const png = await waveformPng(final.channels);
+// Decode the final ogg, measure it and draw the waveform
+async function robloxAnalyze(audio, ogg) {
+  const duration = audio.channels[0].length / audio.sampleRate;
+  const png = await waveformPng(audio.channels);
 
   return frame(
     {
       duration,
-      bitrate: duration > 0 ? Math.round((pass2.length * 8) / duration / 1000) : 0,
-      sampleRate: final.sampleRate,
-      lufs: loudness(final.channels, final.sampleRate),
-      peak: truePeak(final.channels),
+      bitrate: duration > 0 ? Math.round((ogg.length * 8) / duration / 1000) : 0,
+      sampleRate: audio.sampleRate,
+      lufs: loudness(audio.channels, audio.sampleRate),
+      peak: truePeak(audio.channels),
     },
-    pass2,
+    ogg,
     png
   );
 }
@@ -355,9 +357,16 @@ export default {
       if (url.pathname === "/loud") {
         out = await loud(audio);
         fmt = audio.fmt;
-      } else if (url.pathname === "/roblox") {
+      } else if (url.pathname === "/roblox/pass") {
         const q = parseFloat(url.searchParams.get("quality"));
-        out = await roblox(audio, Number.isFinite(q) ? q : ROBLOX_DEFAULT_QUALITY);
+        out = await robloxPass(
+          audio,
+          Number.isFinite(q) ? q : ROBLOX_DEFAULT_QUALITY,
+          url.searchParams.get("first") === "1"
+        );
+        fmt = "ogg";
+      } else if (url.pathname === "/roblox/analyze") {
+        out = await robloxAnalyze(audio, input);
         fmt = "roblox";
       } else if (url.pathname === "/convert") {
         fmt = url.searchParams.get("to") || "";
