@@ -300,6 +300,120 @@ async def _dispatch_command(
         )
 
 
+# --- Right-click (Apps) message commands ---
+
+# Name shown in the Apps menu -> module in cmds/ with a run_message() function
+MESSAGE_COMMANDS = {
+    "Convert": "convert",
+    "Merge": "merge",
+    "Roblox": "roblox",
+    "Method loud": "method",
+}
+
+# Modules whose buttons and modals use custom_ids like "<module>:<action>"
+INTERACTIVE_MODULES = {"convert", "merge"}
+
+
+async def _dispatch_message_command(
+    interaction: dict,
+    env,
+    ctx=None,
+) -> dict:
+
+    name = str((interaction.get("data") or {}).get("name") or "")
+    module_name = MESSAGE_COMMANDS.get(name)
+
+    if module_name is None:
+        return _ephemeral(
+            f"No handler found for the `{name}` message command."
+        )
+
+    try:
+        module = importlib.import_module(
+            f"cmds.{module_name}"
+        )
+
+    except Exception as exc:
+        return _ephemeral(
+            f"Failed to load `{name}`: `{exc}`"
+        )
+
+    handler = getattr(module, "run_message", None)
+
+    if not callable(handler):
+        return _ephemeral(
+            f"`cmds.{module_name}` is missing a `run_message` function."
+        )
+
+    try:
+        return await _invoke_handler(
+            handler,
+            interaction,
+            env,
+            ctx,
+        )
+
+    except Exception as exc:
+        print(f"[dispatcher] Message command error: {exc}")
+
+        return _ephemeral(
+            f"Command failed: `{exc}`"
+        )
+
+
+async def _dispatch_interactive(
+    interaction: dict,
+    env,
+    ctx,
+    attr: str,
+):
+    """Route a button (handle_component) or modal (handle_modal) by the
+    module prefix of its custom_id. Returns None when no module owns it."""
+
+    custom_id = str(
+        (interaction.get("data") or {}).get("custom_id") or ""
+    )
+
+    module_name = custom_id.split(":", 1)[0]
+
+    if module_name not in INTERACTIVE_MODULES:
+        return None
+
+    try:
+        module = importlib.import_module(
+            f"cmds.{module_name}"
+        )
+
+    except Exception as exc:
+        print(f"[dispatcher] Failed to load {module_name}: {exc}")
+
+        return _ephemeral(
+            f"Failed to load `cmds.{module_name}`: `{exc}`"
+        )
+
+    handler = getattr(module, attr, None)
+
+    if not callable(handler):
+        return _ephemeral(
+            f"`cmds.{module_name}` is missing `{attr}`."
+        )
+
+    try:
+        return await _invoke_handler(
+            handler,
+            interaction,
+            env,
+            ctx,
+        )
+
+    except Exception as exc:
+        print(f"[dispatcher] {attr} error: {exc}")
+
+        return _ephemeral(
+            f"Something went wrong: `{exc}`"
+        )
+
+
 # --- Component dispatcher ---
 
 async def _dispatch_component(
@@ -353,6 +467,16 @@ async def _dispatch_component(
             return _ephemeral(
                 f"Button handler failed: `{exc}`"
             )
+
+    result = await _dispatch_interactive(
+        interaction,
+        env,
+        ctx,
+        "handle_component",
+    )
+
+    if result is not None:
+        return result
 
     return _ephemeral(
         f"Unhandled component interaction: `{custom_id}`"
@@ -466,6 +590,16 @@ class Default(WorkerEntrypoint):
 
             data = interaction.get("data") or {}
 
+            # Right-click > Apps on a message (command type 3)
+            if data.get("type") == 3:
+                result = await _dispatch_message_command(
+                    interaction,
+                    env,
+                    ctx,
+                )
+
+                return _json_response(result)
+
             cmd_name = str(
                 data.get("name") or ""
             )
@@ -487,6 +621,21 @@ class Default(WorkerEntrypoint):
                 env,
                 ctx,
             )
+
+            return _json_response(result)
+
+        # Modal submit
+        if interaction_type == 5:
+
+            result = await _dispatch_interactive(
+                interaction,
+                env,
+                ctx,
+                "handle_modal",
+            )
+
+            if result is None:
+                result = _ephemeral("Unhandled modal.")
 
             return _json_response(result)
 
